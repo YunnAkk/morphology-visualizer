@@ -1,0 +1,1648 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Morphology Stepper</title>
+<style>
+  /* ------------------------------------------------------------------
+     Colour tokens and sizes. --cell is the size of one pixel on screen;
+     the pixel-size slider changes it.
+     ------------------------------------------------------------------ */
+  :root {
+    --cell: 30px;
+    --out-cell: calc(var(--cell) * 0.8);   /* output grid is a little smaller */
+    --bg: #f4f5f7;
+    --panel: #ffffff;
+    --ink: #1d2330;
+    --muted: #667085;
+    --line: #d0d5dd;
+    --accent: #2563eb;        /* blue: UI accent, current output pixel */
+    --se-on: #0f766e;         /* teal: cells that belong to the SE */
+    --se-off: #eef1f4;
+    --origin: #dc2626;        /* red: the SE origin (anchor) */
+    --covered: #f97316;       /* orange: image pixels covered by the SE */
+    --pixel-0: #111111;       /* binary 0 = black */
+    --pixel-1: #ffffff;       /* binary 1 = white */
+    --pending: #c9d3e0;       /* output pixel not computed yet */
+  }
+
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body {
+    margin: 0;
+    font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    color: var(--ink);
+    background: var(--bg);
+  }
+  header {
+    padding: 8px 16px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--line);
+    display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap;
+  }
+  header h1 { font-size: 17px; margin: 0; }
+  header .hint { color: var(--muted); font-size: 13px; }
+  .preset-row { gap: 4px; }
+  .preset-row button { padding: 3px 7px; font-size: 13px; }
+  .badge { margin-left: auto; font-size: 12px; padding: 2px 10px; border-radius: 999px; cursor: help; white-space: nowrap; }
+  .badge.pass { background: #dcfce7; color: #166534; }
+  .badge.fail { background: #fee2e2; color: #991b1b; font-weight: 700; }
+
+  /* Three-column layout: image | SE + controls | step view + output */
+  main {
+    display: grid;
+    grid-template-columns: minmax(260px, 1fr) 310px minmax(380px, 1.6fr);
+    gap: 12px;
+    padding: 12px;
+    align-items: start;
+  }
+  @media (max-width: 1200px) {
+    main { grid-template-columns: 1fr; }
+  }
+  .column { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 10px 12px;
+    min-width: 0;
+  }
+  .card h2 { font-size: 15px; margin: 0 0 6px; }
+  .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 6px 0; }
+  label { user-select: none; }
+  button {
+    font: inherit; padding: 4px 10px; border-radius: 6px;
+    border: 1px solid var(--line); background: #fff; cursor: pointer;
+  }
+  button:hover { border-color: var(--accent); }
+  button.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .muted { color: var(--muted); font-size: 13px; }
+  .placeholder {
+    color: var(--muted); font-style: italic; padding: 24px; text-align: center;
+    border: 1px dashed var(--line); border-radius: 6px;
+  }
+  .side-by-side { display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-start; }
+  .side-by-side > .card { flex: 0 1 auto; }
+
+  /* Scrollable box around big grids so a 40x40 image never breaks the layout */
+  .grid-scroll {
+    overflow: auto;
+    max-height: 70vh;
+    max-width: 100%;
+    padding: 2px;
+  }
+  #stepViewScroll { max-height: 62vh; }
+  #outputScroll { max-height: 45vh; }
+
+  /* A pixel grid is a CSS grid of square cells */
+  .pixel-grid {
+    display: grid;
+    gap: 1px;
+    background: #888;           /* the gap colour = thin grid lines */
+    border: 1px solid #888;
+    width: max-content;
+    touch-action: none;         /* lets touch-drag paint instead of scroll */
+    user-select: none;
+  }
+  .pixel {
+    width: var(--cell); height: var(--cell);
+    display: flex; align-items: center; justify-content: center;
+    font-size: calc(var(--cell) * 0.4);
+    font-variant-numeric: tabular-nums;
+    position: relative;
+  }
+  #imageEditorGrid .pixel { cursor: crosshair; }
+  .cell-text { position: relative; z-index: 3; font-weight: 600; }
+  .value-0 { background: var(--pixel-0); color: #f1f1f1; }
+  .value-1 { background: var(--pixel-1); color: #111; }
+
+  /* ---- Step view overlays ---- */
+  /* Pixels outside the image: diagonal hatching, they count as 0 */
+  .pixel.outside {
+    background: repeating-linear-gradient(45deg, #eceef2 0 4px, #c4cad3 4px 8px);
+    color: #7a1f00;
+  }
+  /* Covered pixel: orange tint + orange inner border */
+  .pixel.covered::before {
+    content: ""; position: absolute; inset: 0; z-index: 1;
+    background: rgba(249, 115, 22, 0.38);
+    box-shadow: inset 0 0 0 3px var(--covered);
+  }
+  .pixel.covered.value-0 { color: #fff; }
+  .pixel.covered.outside .cell-text { font-style: italic; }
+  /* Cell inside the SE's K x K box but not part of the shape: dashed outline */
+  .pixel.se-box::before {
+    content: ""; position: absolute; inset: 2px; z-index: 1;
+    border: 2px dashed rgba(15, 118, 110, 0.9);
+  }
+  /* Origin: red ring with a dot (same marker as in the SE editor) */
+  .pixel.origin-here::after, .se-cell.is-origin::after {
+    content: ""; position: absolute; z-index: 4;
+    inset: calc(var(--size, var(--cell)) * 0.16);
+    border: 3px solid var(--origin);
+    border-radius: 50%;
+    background: radial-gradient(circle, var(--origin) 0 3px, transparent 4px);
+  }
+  .pixel.origin-here::after { inset: calc(var(--cell) * 0.1); background: none; }
+  /* The output pixel being computed: thick blue square outline */
+  .pixel.current-output { outline: 3px solid var(--accent); outline-offset: -1px; z-index: 4; }
+
+  /* ---- Output grid ---- */
+  #outputGrid .pixel { width: var(--out-cell); height: var(--out-cell); font-size: calc(var(--out-cell) * 0.42); cursor: pointer; }
+  #outputGrid .pixel.pending { background: var(--pending); color: transparent; }
+  /* Output positions the stride never visits: hatched, cannot be clicked */
+  #outputGrid .pixel.skipped, .swatch.skipped-swatch {
+    background: repeating-linear-gradient(-45deg, #ffffff 0 3px, #cbd5e1 3px 5px); cursor: not-allowed;
+  }
+  #outputGrid .pixel.current-output { box-shadow: 0 0 0 3px #93c5fd; }
+
+  /* ---- Structuring-element editor cells ---- */
+  .se-grid { background: #999; border-color: #999; }
+  .se-cell {
+    --size: 30px;
+    width: var(--size); height: var(--size);
+    background: var(--se-off);
+    cursor: pointer;
+    position: relative;
+  }
+  .se-cell.in-shape { background: var(--se-on); }
+  .se-grid.setting-origin .se-cell { cursor: cell; }
+  .se-grid.setting-origin { outline: 3px dashed var(--origin); outline-offset: 3px; }
+  .se-grid.mini .se-cell { --size: 18px; cursor: default; }
+  .se-grid.mini .se-cell.is-origin::after { border-width: 2px; background: none; }
+
+  .legend { display: flex; gap: 10px; flex-wrap: wrap; font-size: 12px; color: var(--muted); margin-top: 6px; }
+  .legend span { display: inline-flex; align-items: center; gap: 4px; }
+  .swatch { width: 14px; height: 14px; border: 1px solid #999; display: inline-block; position: relative; flex: none; }
+  .swatch.origin-swatch { border: 3px solid var(--origin); border-radius: 50%; }
+  .swatch.covered-swatch { background: rgba(249,115,22,0.38); border: 2px solid var(--covered); }
+  .swatch.box-swatch { border: 2px dashed var(--se-on); }
+  .swatch.current-swatch { border: 3px solid var(--accent); }
+  .swatch.grey-ramp { width: 60px; background: linear-gradient(to right, #000, #fff); }
+  .swatch.outside-swatch { background: repeating-linear-gradient(45deg, #eceef2 0 3px, #c4cad3 3px 6px); }
+
+  input[type="range"] { vertical-align: middle; }
+  output { font-variant-numeric: tabular-nums; min-width: 2.5em; display: inline-block; }
+
+  /* ---- Playback ---- */
+  .playback { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
+  .playback button { padding: 4px 4px; white-space: nowrap; }
+  #playPauseButton { grid-column: span 4; font-weight: 600; }
+  .readout {
+    font: 600 15px/1.3 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    background: #eef2ff; border: 1px solid #c7d2fe; border-radius: 6px;
+    padding: 6px 8px; margin-top: 6px;
+  }
+  .readout small { font-weight: 400; color: var(--muted); }
+  .reflect-row.disabled { opacity: 0.5; }
+  .info-dot {
+    display: inline-flex; width: 16px; height: 16px; border-radius: 50%;
+    align-items: center; justify-content: center; font-size: 11px; font-weight: 700;
+    background: var(--muted); color: #fff; cursor: help;
+  }
+
+  /* ---- Axis labels (x along the top, y down the left), sticky while scrolling ---- */
+  .axis-frame {
+    --axis-cell: var(--cell);
+    display: grid; grid-template-columns: auto auto; width: max-content;
+  }
+  .axis-frame.output-frame { --axis-cell: var(--out-cell); }
+  .axis-top, .axis-left, .axis-corner {
+    background: var(--panel); color: var(--muted);
+    font: 10px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    position: sticky; z-index: 6;
+  }
+  .axis-corner { top: 0; left: 0; z-index: 7; font-size: 9px; display: flex; align-items: flex-end; justify-content: flex-end; padding: 0 3px 3px 0; }
+  .axis-top { top: 0; display: flex; gap: 1px; padding: 0 1px 3px; }
+  .axis-top span { width: var(--axis-cell); flex: none; text-align: center; }
+  .axis-left { left: 0; display: flex; flex-direction: column; gap: 1px; padding: 1px 4px 1px 0; }
+  .axis-left span { height: var(--axis-cell); flex: none; display: flex; align-items: center; justify-content: flex-end; min-width: 16px; }
+  .axis-frame .axis-outside { color: #b0b6c0; }
+  .axis-frame .axis-current { color: var(--accent); font-weight: 700; }
+
+  /* ---- Step view toolbar, scan path overlay ---- */
+  .card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .card-head h2 { margin: 0; }
+  .view-options { margin: 0; font-size: 13px; }
+  .view-options input[type=range] { width: 90px; }
+  .grid-stack { position: relative; }
+  /* Layering inside the step view: pixel colour < orange tint (1) < scan path (2) < values (3) < origin ring (4) */
+  #scanPathSvg { position: absolute; left: 0; top: 0; pointer-events: none; z-index: 2; overflow: visible; }
+  .swatch.trail-swatch { border: none; background: radial-gradient(circle, #7c3aed 0 3px, transparent 4px), linear-gradient(transparent 6px, rgba(124,58,237,.45) 6px 8px, transparent 8px); }
+
+  /* ---- Magnified window: cells outside the SE box are context, so dim them ---- */
+  #magnifierGrid .pixel.context { opacity: 0.55; }
+  #magnifierCard { max-width: 300px; }
+  /* Magnifier keeps its size, the output card takes the remaining width (and scrolls if needed) */
+  #magnifierOutputRow { flex-wrap: nowrap; }
+  #magnifierOutputRow > #magnifierCard { flex: none; }
+  #magnifierOutputRow > #outputCard { flex: 1 1 0; min-width: 0; }
+  @media (max-width: 700px) { #magnifierOutputRow { flex-wrap: wrap; } }
+  #magnifierGrid .cell-text { font-weight: 700; }
+
+  /* ---- Calculation panel ---- */
+  #calculationText { font-size: 15px; margin: 0 0 6px; }
+  #calculationText .result { font-weight: 700; }
+  .covered-list { display: flex; flex-wrap: wrap; gap: 4px; margin: 6px 0; }
+  .covered-chip {
+    font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    padding: 1px 5px; border-radius: 4px; border: 1px solid var(--covered); background: #fff7ed;
+  }
+  .covered-chip.outside { border-style: dashed; background: #f3f4f6; }
+  .covered-chip.decisive { background: #fed7aa; font-weight: 700; }
+  .rule { font-size: 12px; color: var(--muted); border-top: 1px solid var(--line); padding-top: 6px; margin-top: 6px; }
+  .warning { color: #b42318; font-weight: 600; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>Mathematical Morphology — Step-through Visualiser</h1>
+  <span class="hint">Keys: ← → step · ↑ ↓ row · Space play/pause · Home/End first/last</span>
+  <span class="badge" id="selfCheckBadge">Self-checks: running…</span>
+</header>
+
+<main>
+  <!-- ============ LEFT: input image editor ============ -->
+  <section class="column">
+    <div class="card">
+      <h2>Input image</h2>
+      <div class="row">
+        <label for="imageSizeSlider">Size N:</label>
+        <input type="range" id="imageSizeSlider" min="5" max="40" value="10">
+        <output id="imageSizeLabel">10</output>
+        <span class="muted">(N×N)</span>
+        <button id="clearImageButton" title="Set every pixel to 0">Clear image</button>
+      </div>
+      <div class="row" title="Switching converts the image. Binary → Grey: 1 becomes 255, 0 stays 0. Grey → Binary: values ≥ 128 become 1, the rest 0.">
+        <span>Mode:</span>
+        <label><input type="radio" name="mode" value="binary" checked> Binary</label>
+        <label><input type="radio" name="mode" value="grey"> Grey-scale</label>
+      </div>
+      <div class="row" id="greyPaintRow" hidden>
+        <label for="greyPaintSlider">Paint value:</label>
+        <input type="range" id="greyPaintSlider" min="0" max="255" value="255">
+        <input type="number" id="greyPaintNumber" min="0" max="255" value="255" style="width:4.5em">
+        <i class="swatch" id="greyPaintSwatch" style="width:22px;height:22px;background:#fff"></i>
+      </div>
+      <div class="row preset-row" title="Presets replace the whole image. In binary mode they are thresholded at 128.">
+        <span>Presets:</span>
+        <button data-preset="square" title="A filled square in the middle">Square</button>
+        <button data-preset="ring" title="A ring (annulus)">Ring</button>
+        <button data-preset="noisy" title="A square with random noise (the same every time)">Noisy</button>
+        <button data-preset="gradient" title="A left-to-right ramp from 0 to 255">Gradient</button>
+        <button data-preset="blobs" title="Two soft bright blobs of different brightness">Blobs</button>
+      </div>
+      <p class="muted" id="imageHelpText" style="margin:4px 0 8px"></p>
+      <div class="grid-scroll">
+        <div class="axis-frame">
+          <div class="axis-corner">y\x</div>
+          <div class="axis-top" id="imageAxisTop"></div>
+          <div class="axis-left" id="imageAxisLeft"></div>
+          <div id="imageEditorGrid" class="pixel-grid"></div>
+        </div>
+      </div>
+      <div class="legend" id="imageLegend"></div>
+    </div>
+  </section>
+
+  <!-- ============ MIDDLE: structuring element + controls ============ -->
+  <section class="column">
+    <div class="card">
+      <h2>Structuring element (SE)</h2>
+      <div class="row">
+        <label for="seSizeSlider">Size K:</label>
+        <input type="range" id="seSizeSlider" min="1" max="9" value="3">
+        <output id="seSizeLabel">3</output>
+        <span class="muted">(K×K)</span>
+      </div>
+      <div class="row">
+        <button id="setOriginButton" title="Click this, then click any SE cell to make it the origin">Set origin</button>
+        <button id="seFillButton" title="Make every cell part of the SE">Fill</button>
+        <button id="seClearButton" title="Remove every cell from the SE">Clear</button>
+        <button id="seCrossButton" title="A plus-shaped SE through the origin">Cross</button>
+      </div>
+      <p class="muted" id="seHelpText" style="margin:4px 0 8px">Click a cell to add or remove it.</p>
+      <div class="side-by-side" style="align-items:flex-end">
+        <div id="seEditorGrid" class="pixel-grid se-grid"></div>
+        <div>
+          <div class="muted" id="appliedSeLabel" style="margin-bottom:4px">As applied:</div>
+          <div id="appliedSeGrid" class="pixel-grid se-grid mini"></div>
+        </div>
+      </div>
+      <div class="legend">
+        <span><i class="swatch" style="background:var(--se-on)"></i>in SE</span>
+        <span><i class="swatch" style="background:var(--se-off)"></i>not in SE</span>
+        <span><i class="swatch origin-swatch"></i>origin</span>
+      </div>
+      <p class="muted" id="seSummaryText" style="margin:6px 0 0"></p>
+    </div>
+
+    <div class="card">
+      <h2>Operation &amp; playback</h2>
+      <div class="row">
+        <label><input type="radio" name="operation" value="erosion" checked> Erosion (⊖)</label>
+        <label><input type="radio" name="operation" value="dilation"> Dilation (⊕)</label>
+      </div>
+      <div class="row reflect-row" id="reflectRow"
+           title="Textbook dilation A ⊕ B slides the REFLECTED SE B̂ = { −b : b ∈ B }, i.e. B rotated 180° about its origin. With this on, a single foreground pixel dilates into a copy of B itself (the Minkowski sum). Turn it off to slide B exactly as drawn: for an asymmetric SE the result is then mirrored. Symmetric SEs give the same result either way. Erosion never reflects.">
+        <label><input type="checkbox" id="reflectCheckbox" checked> Reflect SE for dilation</label>
+        <span class="info-dot">i</span>
+      </div>
+      <div class="row" title="The origin visits x = 0, s, 2s, … in rows y = 0, s, 2s, …. Output pixels it never visits stay hatched.">
+        <label for="strideInput">Stride s:</label>
+        <input type="number" id="strideInput" min="1" max="10" value="1" style="width:4em">
+        <span class="muted" id="strideInfo"></span>
+      </div>
+      <div class="playback">
+        <button id="firstButton" title="First position (Home)">⏮ First</button>
+        <button id="prevButton" title="Previous position (←)">◀ Prev</button>
+        <button id="nextButton" title="Next position (→)">Next ▶</button>
+        <button id="lastButton" title="Last position (End)">Last ⏭</button>
+        <button id="playPauseButton" title="Play / pause (Space)">▶ Play</button>
+      </div>
+      <div class="row">
+        <label for="speedSlider">Speed:</label>
+        <input type="range" id="speedSlider" min="1" max="40" value="8">
+        <output id="speedLabel">4 steps/s</output>
+      </div>
+      <div class="readout" id="positionReadout">origin x=0, y=0</div>
+    </div>
+
+    <div class="card">
+      <h2>Calculation</h2>
+      <p id="calculationText"></p>
+      <div id="coveredList" class="covered-list"></div>
+      <div id="calculationFootnote" class="muted"></div>
+      <div id="ruleText" class="rule"></div>
+    </div>
+  </section>
+
+  <!-- ============ RIGHT: step view + output ============ -->
+  <section class="column">
+    <div class="card">
+      <div class="card-head">
+        <h2>Step view <span class="muted" id="stepViewSubtitle"></span></h2>
+        <div class="row view-options">
+          <label title="Draw the path the origin has taken so far"><input type="checkbox" id="scanPathCheckbox" checked> Scan path</label>
+          <label for="cellSizeSlider">Pixel size:</label>
+          <input type="range" id="cellSizeSlider" min="16" max="48" value="30">
+          <output id="cellSizeLabel">30px</output>
+        </div>
+      </div>
+      <div class="grid-scroll" id="stepViewScroll">
+        <div class="axis-frame">
+          <div class="axis-corner">y\x</div>
+          <div class="axis-top" id="stepAxisTop"></div>
+          <div class="axis-left" id="stepAxisLeft"></div>
+          <div class="grid-stack">
+            <div id="stepViewGrid" class="pixel-grid"></div>
+            <svg id="scanPathSvg" aria-hidden="true"></svg>
+          </div>
+        </div>
+      </div>
+      <div class="legend">
+        <span><i class="swatch covered-swatch"></i>covered by SE (value shown)</span>
+        <span><i class="swatch box-swatch"></i>SE box, not in shape</span>
+        <span><i class="swatch origin-swatch"></i>origin</span>
+        <span><i class="swatch current-swatch"></i>output pixel being computed</span>
+        <span><i class="swatch outside-swatch"></i>outside image (= 0)</span>
+        <span><i class="swatch trail-swatch"></i>scan path (latest moves as arrows)</span>
+      </div>
+    </div>
+    <div class="side-by-side" id="magnifierOutputRow">
+      <div class="card" id="magnifierCard">
+        <h2>Magnified window</h2>
+        <div class="axis-frame" id="magnifierFrame">
+          <div class="axis-corner">y\x</div>
+          <div class="axis-top" id="magAxisTop"></div>
+          <div class="axis-left" id="magAxisLeft"></div>
+          <div id="magnifierGrid" class="pixel-grid"></div>
+        </div>
+        <p class="muted" id="magnifierCaption" style="margin:6px 0 0"></p>
+      </div>
+      <div class="card" id="outputCard">
+        <h2>Output <span class="muted">(click a cell to jump there)</span></h2>
+        <div class="grid-scroll" id="outputScroll">
+          <div class="axis-frame output-frame">
+            <div class="axis-corner">y\x</div>
+            <div class="axis-top" id="outputAxisTop"></div>
+            <div class="axis-left" id="outputAxisLeft"></div>
+            <div id="outputGrid" class="pixel-grid"></div>
+          </div>
+        </div>
+        <div class="legend">
+          <span id="outputValueLegend"></span>
+          <span><i class="swatch" style="background:var(--pending)"></i>not computed yet</span>
+          <span><i class="swatch skipped-swatch"></i>skipped by stride</span>
+          <span><i class="swatch current-swatch"></i>current</span>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script>
+"use strict";
+
+/* =====================================================================
+   1. APPLICATION STATE
+   Everything the page shows is derived from this one object.
+   Coordinates: x = column, y = row, (0,0) is the top-left pixel.
+   Images are stored as arrays of rows: image[y][x].
+   ===================================================================== */
+const appState = {
+  mode: "binary",          // "binary" (pixels 0/1) or "grey" (pixels 0..255), grey arrives in phase 4
+  imageSize: 10,           // N
+  imagePixels: [],         // N x N array of rows
+  seSize: 3,               // K
+  seMask: [],              // K x K array of rows, 1 = cell belongs to the SE shape
+  seOrigin: { row: 1, col: 1 },  // the anchor; may sit on a cell that is NOT in the shape
+  isSettingOrigin: false,  // true while the "Set origin" mode is active
+  operation: "erosion",    // "erosion" or "dilation"
+  reflectForDilation: true,
+  stride: 1,               // phase 5 adds a control for this
+  currentStepIndex: 0,     // index into the list of visited origin positions
+  isPlaying: false,
+  stepsPerSecond: 4,
+  greyPaintValue: 255,     // value painted in grey-scale mode
+  showScanPath: true,
+};
+
+/* Results derived from the state; recomputed whenever the inputs change. */
+const derived = {
+  appliedSe: null,         // { mask, origin } of the SE actually slid over the image
+  offsets: [],             // applied SE as {dx, dy} offsets from the origin
+  visitedPositions: [],    // [{x, y}] in scan order
+  stepIndexAt: [],         // N x N: step index at which each pixel is computed, -1 if never
+  fullOutput: [],          // N x N: output values (null where not visited)
+};
+
+/* =====================================================================
+   2. HELPERS FOR IMAGES AND THE SE
+   ===================================================================== */
+
+/** Make a rows x cols 2-D array filled with fillValue. */
+function createGrid(rows, cols, fillValue) {
+  return Array.from({ length: rows }, () => new Array(cols).fill(fillValue));
+}
+
+/** Resize an image to newSize x newSize, keeping the overlapping top-left part; new pixels are 0. */
+function resizeImage(oldImage, newSize) {
+  const resized = createGrid(newSize, newSize, 0);
+  for (let y = 0; y < Math.min(newSize, oldImage.length); y++) {
+    for (let x = 0; x < Math.min(newSize, oldImage[y].length); x++) {
+      resized[y][x] = oldImage[y][x];
+    }
+  }
+  return resized;
+}
+
+/** Default origin = centre cell (floor(K/2), floor(K/2)), the same convention as OpenCV. */
+function defaultOrigin(seSize) {
+  const centre = Math.floor(seSize / 2);
+  return { row: centre, col: centre };
+}
+
+/**
+ * Reflect an SE about its origin (rotate it 180°): B̂ = { -b : b ∈ B }.
+ * Cell (row, col) moves to (K-1-row, K-1-col), and so does the origin.
+ */
+function reflectSe(seMask, seOrigin) {
+  const K = seMask.length;
+  const reflectedMask = seMask.map((_, row) => seMask[K - 1 - row].slice().reverse());
+  return { mask: reflectedMask, origin: { row: K - 1 - seOrigin.row, col: K - 1 - seOrigin.col } };
+}
+
+/**
+ * The SE that is actually slid over the image:
+ *   erosion            -> B as drawn
+ *   dilation (reflect) -> B̂, the textbook definition  (A ⊕ B)(z) = 1  iff  B̂ placed at z hits A
+ *   dilation (no refl.) -> B as drawn
+ */
+function getAppliedSe(seMask, seOrigin, operation, reflectForDilation) {
+  if (operation === "dilation" && reflectForDilation) return reflectSe(seMask, seOrigin);
+  return { mask: seMask, origin: seOrigin };
+}
+
+/**
+ * Turn an SE mask + origin into a list of offsets {dx, dy} relative to the origin.
+ * An SE cell at (row, col) means: "when the origin sits on pixel (x, y),
+ * this SE cell covers pixel (x + dx, y + dy)" with dx = col - originCol, dy = row - originRow.
+ * Offsets come out in raster order (top-to-bottom, left-to-right).
+ */
+function seMaskToOffsets(seMask, seOrigin) {
+  const offsets = [];
+  for (let row = 0; row < seMask.length; row++) {
+    for (let col = 0; col < seMask[row].length; col++) {
+      if (seMask[row][col] === 1) {
+        offsets.push({ dx: col - seOrigin.col, dy: row - seOrigin.row });
+      }
+    }
+  }
+  return offsets;
+}
+
+/* =====================================================================
+   3. THE MORPHOLOGY ITSELF (pure functions, no DOM)
+   The calculation panel, the output grid and the self-checks all use
+   computeOutputAt, so the explanation always matches the output.
+   ===================================================================== */
+
+/** Pixel value, or 0 (background) when (x, y) lies outside the image. */
+function getPixelOrBackground(image, x, y) {
+  const inside = y >= 0 && y < image.length && x >= 0 && x < image[0].length;
+  return inside ? image[y][x] : 0;
+}
+
+/**
+ * Compute ONE output pixel: place the SE origin on (x, y), collect the
+ * pixels under the SE cells, and combine them.
+ *   Binary erosion : 1 iff every covered pixel is 1   (the SE "fits" in the foreground)
+ *   Binary dilation: 1 iff at least one covered pixel is 1  (the SE "hits" the foreground)
+ * Returns { coveredCells, outputValue, explanationText }.
+ */
+function computeOutputAt(image, offsets, x, y, operation, mode, isReflected) {
+  const opName = operation === "erosion" ? "erosion" : "dilation";
+  const modeName = mode === "binary" ? "Binary" : "Grey";
+  const where = `at (${x},${y})` + (isReflected ? " with the reflected SE" : "");
+
+  if (offsets.length === 0) {
+    return {
+      coveredCells: [], outputValue: null,
+      explanationText: `${modeName} ${opName} ${where}: the SE is empty, so nothing is covered and the result is undefined. Add at least one SE cell.`,
+    };
+  }
+
+  // Gather what the SE covers, in SE raster order.
+  const coveredCells = offsets.map(({ dx, dy }) => {
+    const pixelX = x + dx, pixelY = y + dy;
+    const isOutside = pixelY < 0 || pixelY >= image.length || pixelX < 0 || pixelX >= image[0].length;
+    return { x: pixelX, y: pixelY, value: getPixelOrBackground(image, pixelX, pixelY), isOutside };
+  });
+  const values = coveredCells.map(cell => cell.value);
+  const valueListText = "[" + coveredCells.map(c => c.value + (c.isOutside ? "*" : "")).join(", ") + "]";
+
+  let outputValue, reasonText;
+  if (mode === "binary") {
+    if (operation === "erosion") {
+      const allOnes = values.every(v => v === 1);
+      outputValue = allOnes ? 1 : 0;
+      reasonText = allOnes ? "All are 1" : "Not all are 1";
+    } else {
+      const anyOne = values.some(v => v === 1);
+      outputValue = anyOne ? 1 : 0;
+      reasonText = anyOne ? "At least one is 1" : "None is 1";
+    }
+  } else {
+    // Grey-scale with a FLAT SE: erosion = minimum, dilation = maximum of the covered values.
+    // (For binary images these give exactly the same answers as the rules above.)
+    if (operation === "erosion") {
+      outputValue = Math.min(...values);
+      reasonText = `Minimum = ${outputValue}`;
+    } else {
+      outputValue = Math.max(...values);
+      reasonText = `Maximum = ${outputValue}`;
+    }
+  }
+  return {
+    coveredCells, outputValue,
+    explanationText: `${modeName} ${opName} ${where}: covered values = ${valueListText}. ${reasonText}, so output = ${outputValue}.`,
+  };
+}
+
+/**
+ * Convert an image between modes (returns a new image):
+ *   binary -> grey : 1 becomes 255, 0 stays 0
+ *   grey -> binary : threshold at 128, i.e. value >= 128 becomes 1, otherwise 0
+ */
+function convertImageMode(image, toMode) {
+  return image.map(row => row.map(value =>
+    toMode === "grey" ? (value === 1 ? 255 : 0) : (value >= 128 ? 1 : 0)));
+}
+
+/** Origin positions in scan order: rows y = 0, s, 2s, ...; within a row x = 0, s, 2s, ... */
+function listVisitedPositions(imageSize, stride) {
+  const positions = [];
+  for (let y = 0; y < imageSize; y += stride) {
+    for (let x = 0; x < imageSize; x += stride) positions.push({ x, y });
+  }
+  return positions;
+}
+
+/** Whole output image: null at positions the scan never visits. */
+function computeFullOutput(image, offsets, operation, mode, stride) {
+  const N = image.length;
+  const output = createGrid(N, N, null);
+  for (const { x, y } of listVisitedPositions(N, stride)) {
+    output[y][x] = computeOutputAt(image, offsets, x, y, operation, mode, false).outputValue;
+  }
+  return output;
+}
+
+/** Recompute everything derived from the state (cheap: at most 40*40*81 lookups). */
+function recomputeDerived() {
+  const N = appState.imageSize;
+  derived.appliedSe = getAppliedSe(appState.seMask, appState.seOrigin, appState.operation, appState.reflectForDilation);
+  derived.offsets = seMaskToOffsets(derived.appliedSe.mask, derived.appliedSe.origin);
+  derived.visitedPositions = listVisitedPositions(N, appState.stride);
+  derived.stepIndexAt = createGrid(N, N, -1);
+  derived.visitedPositions.forEach(({ x, y }, index) => { derived.stepIndexAt[y][x] = index; });
+  derived.fullOutput = computeFullOutput(appState.imagePixels, derived.offsets, appState.operation, appState.mode, appState.stride);
+  // Keep the current step, clamped to the new range.
+  appState.currentStepIndex = Math.min(appState.currentStepIndex, derived.visitedPositions.length - 1);
+}
+
+function isReflectionActive() {
+  return appState.operation === "dilation" && appState.reflectForDilation;
+}
+
+/* =====================================================================
+   4. DOM REFERENCES AND GRID BUILDING
+   Grids are rebuilt only when their size changes; otherwise we just
+   update classes and text on the existing cells.
+   ===================================================================== */
+const $ = id => document.getElementById(id);
+const dom = {
+  imageEditorGrid: $("imageEditorGrid"), imageSizeSlider: $("imageSizeSlider"), imageSizeLabel: $("imageSizeLabel"),
+  clearImageButton: $("clearImageButton"),
+  seEditorGrid: $("seEditorGrid"), seSizeSlider: $("seSizeSlider"), seSizeLabel: $("seSizeLabel"),
+  setOriginButton: $("setOriginButton"), seFillButton: $("seFillButton"), seClearButton: $("seClearButton"),
+  seCrossButton: $("seCrossButton"), seHelpText: $("seHelpText"), seSummaryText: $("seSummaryText"),
+  appliedSeGrid: $("appliedSeGrid"), appliedSeLabel: $("appliedSeLabel"),
+  reflectCheckbox: $("reflectCheckbox"), reflectRow: $("reflectRow"),
+  firstButton: $("firstButton"), prevButton: $("prevButton"), playPauseButton: $("playPauseButton"),
+  nextButton: $("nextButton"), lastButton: $("lastButton"),
+  speedSlider: $("speedSlider"), speedLabel: $("speedLabel"),
+  cellSizeSlider: $("cellSizeSlider"), cellSizeLabel: $("cellSizeLabel"),
+  positionReadout: $("positionReadout"),
+  calculationText: $("calculationText"), coveredList: $("coveredList"),
+  calculationFootnote: $("calculationFootnote"), ruleText: $("ruleText"),
+  stepViewGrid: $("stepViewGrid"), stepViewScroll: $("stepViewScroll"), stepViewSubtitle: $("stepViewSubtitle"),
+  outputGrid: $("outputGrid"), outputScroll: $("outputScroll"),
+  imageAxisTop: $("imageAxisTop"), imageAxisLeft: $("imageAxisLeft"),
+  stepAxisTop: $("stepAxisTop"), stepAxisLeft: $("stepAxisLeft"),
+  outputAxisTop: $("outputAxisTop"), outputAxisLeft: $("outputAxisLeft"),
+  scanPathSvg: $("scanPathSvg"), scanPathCheckbox: $("scanPathCheckbox"),
+  magnifierFrame: $("magnifierFrame"), magnifierGrid: $("magnifierGrid"),
+  magAxisTop: $("magAxisTop"), magAxisLeft: $("magAxisLeft"), magnifierCaption: $("magnifierCaption"),
+  greyPaintRow: $("greyPaintRow"), greyPaintSlider: $("greyPaintSlider"), greyPaintNumber: $("greyPaintNumber"),
+  greyPaintSwatch: $("greyPaintSwatch"), imageHelpText: $("imageHelpText"), imageLegend: $("imageLegend"),
+  outputValueLegend: $("outputValueLegend"),
+  strideInput: $("strideInput"), strideInfo: $("strideInfo"), selfCheckBadge: $("selfCheckBadge"),
+};
+
+/** Build (or rebuild) a rows x cols grid of <div> cells inside container. Returns cells[y][x]. */
+function buildCellGrid(container, rows, cols, cellClassName) {
+  container.innerHTML = "";
+  container.style.gridTemplateColumns = `repeat(${cols}, auto)`;
+  const cells = createGrid(rows, cols, null);
+  for (let y = 0; y < rows; y++) {
+    for (let x = 0; x < cols; x++) {
+      const cell = document.createElement("div");
+      cell.className = cellClassName;
+      cell.dataset.x = x;
+      cell.dataset.y = y;
+      const text = document.createElement("span");   // holds a value, drawn above overlays
+      text.className = "cell-text";
+      cell.appendChild(text);
+      container.appendChild(cell);
+      cells[y][x] = cell;
+    }
+  }
+  return cells;
+}
+
+/**
+ * Colour a cell by pixel value. Binary mode uses the value-0 / value-1 CSS classes,
+ * grey mode sets the actual shade inline, with white text on dark shades and
+ * black text on light ones so the number stays readable.
+ */
+function setPixelColour(cell, value) {
+  if (appState.mode === "grey") {
+    cell.style.background = `rgb(${value}, ${value}, ${value})`;
+    cell.style.color = value < 128 ? "#fff" : "#111";
+  } else {
+    clearPixelColour(cell);
+  }
+}
+/** Remove inline colours so class styling (hatching, "pending", binary) shows. */
+function clearPixelColour(cell) {
+  cell.style.background = "";
+  cell.style.color = "";
+}
+
+function setCellText(cell, text) {
+  if (cell.firstChild.textContent !== text) cell.firstChild.textContent = text;
+}
+
+/**
+ * Coordinate labels: x values along the top, y values down the left side.
+ * Labels outside 0..N-1 (the padding ring) are greyed out.
+ * Returns { top: [span...], left: [span...] } so the current x / y can be highlighted.
+ */
+function buildAxisLabels(topElement, leftElement, firstX, firstY, count, imageSize) {
+  const makeLabels = (element, firstValue) => {
+    element.innerHTML = "";
+    const spans = [];
+    for (let i = 0; i < count; i++) {
+      const value = firstValue + i;
+      const span = document.createElement("span");
+      span.textContent = value;
+      if (value < 0 || value >= imageSize) span.className = "axis-outside";
+      element.appendChild(span);
+      spans.push(span);
+    }
+    return spans;
+  };
+  return { top: makeLabels(topElement, firstX), left: makeLabels(leftElement, firstY) };
+}
+
+/** Make the labels at index (column, row) stand out, un-highlighting the others. */
+function highlightAxis(axis, columnIndex, rowIndex) {
+  axis.top.forEach((span, i) => span.classList.toggle("axis-current", i === columnIndex));
+  axis.left.forEach((span, i) => span.classList.toggle("axis-current", i === rowIndex));
+}
+
+let stepViewAxis = null;     // axis labels of the step view
+let outputAxis = null;       // axis labels of the output grid
+let imageEditorCells = [];   // [y][x] of the left-hand image editor
+let seEditorCells = [];      // [row][col] of the SE editor
+let stepViewCells = [];      // [gridY][gridX] of the step view (image + padding ring)
+let stepViewPadding = 0;     // width of the "outside the image" ring in the step view
+let outputCells = [];        // [y][x] of the output grid
+
+/* =====================================================================
+   5. RENDERING: editors
+   ===================================================================== */
+function rebuildImageEditor() {
+  imageEditorCells = buildCellGrid(dom.imageEditorGrid, appState.imageSize, appState.imageSize, "pixel");
+  buildAxisLabels(dom.imageAxisTop, dom.imageAxisLeft, 0, 0, appState.imageSize, appState.imageSize);
+  renderImageEditor();
+}
+
+/** Colour each pixel of the image editor from appState.imagePixels. */
+function renderImageEditor() {
+  const N = appState.imageSize;
+  for (let y = 0; y < N; y++) {
+    for (let x = 0; x < N; x++) {
+      const value = appState.imagePixels[y][x];
+      const cell = imageEditorCells[y][x];
+      cell.className = "pixel value-" + value;
+      setPixelColour(cell, value);
+      // In grey mode the exact number matters, so write it in the cell.
+      setCellText(cell, appState.mode === "grey" ? String(value) : "");
+      cell.title = `(x=${x}, y=${y}) = ${value}`;
+    }
+  }
+}
+
+function rebuildSeEditor() {
+  seEditorCells = buildCellGrid(dom.seEditorGrid, appState.seSize, appState.seSize, "se-cell");
+  renderSeEditor();
+}
+
+/** Show SE membership, the origin marker, the "as applied" preview and a summary of the offsets. */
+function renderSeEditor() {
+  const K = appState.seSize;
+  const { row: originRow, col: originCol } = appState.seOrigin;
+  for (let row = 0; row < K; row++) {
+    for (let col = 0; col < K; col++) {
+      const cell = seEditorCells[row][col];
+      const inShape = appState.seMask[row][col] === 1;
+      const isOrigin = row === originRow && col === originCol;
+      cell.className = "se-cell" + (inShape ? " in-shape" : "") + (isOrigin ? " is-origin" : "");
+      cell.title = `SE cell row ${row}, col ${col}: offset (dx=${col - originCol}, dy=${row - originRow})`
+        + (inShape ? ", in SE" : ", not in SE") + (isOrigin ? ", ORIGIN" : "");
+    }
+  }
+  dom.seEditorGrid.classList.toggle("setting-origin", appState.isSettingOrigin);
+  dom.setOriginButton.classList.toggle("active", appState.isSettingOrigin);
+  dom.seHelpText.textContent = appState.isSettingOrigin
+    ? "Click the new origin cell (Esc cancels)."
+    : "Click a cell to add or remove it.";
+
+  // Small preview of the SE as it is actually slid over the image (reflected for textbook dilation).
+  const applied = getAppliedSe(appState.seMask, appState.seOrigin, appState.operation, appState.reflectForDilation);
+  const miniCells = buildCellGrid(dom.appliedSeGrid, K, K, "se-cell");
+  for (let row = 0; row < K; row++) {
+    for (let col = 0; col < K; col++) {
+      const isOrigin = row === applied.origin.row && col === applied.origin.col;
+      miniCells[row][col].className = "se-cell" + (applied.mask[row][col] ? " in-shape" : "") + (isOrigin ? " is-origin" : "");
+    }
+  }
+  dom.appliedSeLabel.textContent = isReflectionActive() ? "As applied: B̂ (reflected)" : "As applied: B (as drawn)";
+
+  // Summary: origin location and the offsets the SE will use.
+  const offsets = seMaskToOffsets(appState.seMask, appState.seOrigin);
+  const originInShape = appState.seMask[originRow][originCol] === 1;
+  const offsetList = offsets.map(o => `(${o.dx},${o.dy})`).join(" ");
+  dom.seSummaryText.innerHTML =
+    `Origin at row ${originRow}, col ${originCol}` +
+    (originInShape ? "" : " <b>(not part of the shape)</b>") + ".<br>" +
+    (offsets.length === 0
+      ? "<b>The SE is empty</b>: add at least one cell."
+      : `${offsets.length} cell${offsets.length === 1 ? "" : "s"}, offsets (dx,dy): ${offsetList}`);
+}
+
+/* =====================================================================
+   6. RENDERING: step view, output grid, calculation panel
+   ===================================================================== */
+
+/**
+ * The step view shows the image plus a ring of "outside" pixels, wide
+ * enough that the SE never runs off the drawing. The ring width is the
+ * furthest the K x K box can reach from its origin.
+ */
+function requiredPadding() {
+  const K = appState.seSize, { row, col } = appState.seOrigin;
+  return Math.max(row, col, K - 1 - row, K - 1 - col);
+}
+
+function rebuildStepViewAndOutput() {
+  const N = appState.imageSize;
+  stepViewPadding = requiredPadding();
+  const size = N + 2 * stepViewPadding;
+  stepViewCells = buildCellGrid(dom.stepViewGrid, size, size, "pixel");
+  stepViewAxis = buildAxisLabels(dom.stepAxisTop, dom.stepAxisLeft, -stepViewPadding, -stepViewPadding, size, N);
+  outputCells = buildCellGrid(dom.outputGrid, N, N, "pixel");
+  outputAxis = buildAxisLabels(dom.outputAxisTop, dom.outputAxisLeft, 0, 0, N, N);
+}
+
+/**
+ * Describe image pixel (x, y) relative to the SE placed with its origin at `position`:
+ *   value     : pixel value (0 if outside the image)
+ *   isOutside : true for pixels beyond the image border
+ *   seRole    : "covered" (an SE cell sits on it), "box" (inside the K x K box but not in
+ *               the shape), or null (not under the SE box at all)
+ *   isOrigin  : true where the origin sits, which is also the output pixel being computed
+ */
+function describeStepCell(x, y, position) {
+  const N = appState.imageSize, K = appState.seSize, applied = derived.appliedSe;
+  const isOutside = x < 0 || y < 0 || x >= N || y >= N;
+  // Which SE cell (row, col) lands on this pixel? Invert  x = position.x + col - originCol.
+  const col = x - position.x + applied.origin.col;
+  const row = y - position.y + applied.origin.row;
+  let seRole = null;
+  if (row >= 0 && row < K && col >= 0 && col < K) seRole = applied.mask[row][col] === 1 ? "covered" : "box";
+  return {
+    value: getPixelOrBackground(appState.imagePixels, x, y),
+    isOutside, seRole,
+    isOrigin: x === position.x && y === position.y,
+  };
+}
+
+/** CSS classes for a step-view / magnifier cell from describeStepCell's result. */
+function stepCellClassName(info) {
+  return "pixel " + (info.isOutside ? "outside" : "value-" + info.value)
+    + (info.seRole === "covered" ? " covered" : info.seRole === "box" ? " se-box" : "")
+    + (info.isOrigin ? " origin-here current-output" : "");
+}
+
+/** Redraw the step view, output grid, magnifier, calculation panel and readout for the current step. */
+function renderStep() {
+  const N = appState.imageSize;
+  const pad = stepViewPadding;
+  const position = derived.visitedPositions[appState.currentStepIndex];
+  const applied = derived.appliedSe;
+  const K = appState.seSize;
+  const result = computeOutputAt(appState.imagePixels, derived.offsets, position.x, position.y,
+                                 appState.operation, appState.mode, isReflectionActive());
+
+  // --- Step view: image pixels, hatched outside ring, SE overlay; values only where covered ---
+  for (let gridY = 0; gridY < N + 2 * pad; gridY++) {
+    for (let gridX = 0; gridX < N + 2 * pad; gridX++) {
+      const x = gridX - pad, y = gridY - pad;              // image coordinates
+      const cell = stepViewCells[gridY][gridX];
+      const info = describeStepCell(x, y, position);
+      cell.className = stepCellClassName(info);
+      if (info.isOutside) clearPixelColour(cell); else setPixelColour(cell, info.value);
+      cell.title = info.isOutside ? `(x=${x}, y=${y}) outside the image, counts as 0` : `(x=${x}, y=${y}) = ${info.value}`;
+      setCellText(cell, info.seRole === "covered" ? String(info.value) : "");
+    }
+  }
+  highlightAxis(stepViewAxis, position.x + pad, position.y + pad);
+
+  // --- Output grid: computed values up to the current step ---
+  for (let y = 0; y < N; y++) {
+    for (let x = 0; x < N; x++) {
+      const cell = outputCells[y][x];
+      const stepIndex = derived.stepIndexAt[y][x];
+      const value = derived.fullOutput[y][x];
+      if (stepIndex === -1) {
+        // The stride never puts the origin here, so this output pixel is never computed.
+        cell.className = "pixel skipped";
+        clearPixelColour(cell);
+        setCellText(cell, "");
+        cell.title = `output (x=${x}, y=${y}) skipped: stride ${appState.stride} never visits this position.`;
+      } else if (stepIndex <= appState.currentStepIndex && value !== null) {
+        cell.className = "pixel value-" + value;
+        setPixelColour(cell, value);
+        setCellText(cell, String(value));
+        cell.title = `output (x=${x}, y=${y}) = ${value}. Click to jump here.`;
+      } else {
+        cell.className = "pixel pending";
+        clearPixelColour(cell);
+        setCellText(cell, "");
+        cell.title = `output (x=${x}, y=${y}) not computed yet. Click to jump here.`;
+      }
+    }
+  }
+  outputCells[position.y][position.x].classList.add("current-output");
+  highlightAxis(outputAxis, position.x, position.y);
+
+  // --- Readout, magnifier, scan path, panel ---
+  const total = derived.visitedPositions.length;
+  dom.positionReadout.innerHTML =
+    `origin x=${position.x}, y=${position.y} <small>· step ${appState.currentStepIndex + 1} of ${total}</small>`;
+  dom.strideInfo.textContent = `visits ${total} of ${N * N} positions`;
+  dom.stepViewSubtitle.textContent = `(${appState.operation}, origin at x=${position.x}, y=${position.y})`;
+  renderMagnifier(position);
+  renderScanPath();
+  renderCalculationPanel(result);
+
+  // --- Keep the SE window and the current output pixel in view inside their scroll boxes ---
+  const boxTopLeft = stepViewCells[position.y - applied.origin.row + pad][position.x - applied.origin.col + pad];
+  const boxBottomRight = stepViewCells[position.y - applied.origin.row + K - 1 + pad][position.x - applied.origin.col + K - 1 + pad];
+  keepInView(dom.stepViewScroll, boxTopLeft, boxBottomRight);
+  keepInView(dom.outputScroll, outputCells[position.y][position.x], outputCells[position.y][position.x]);
+}
+
+/**
+ * Magnified window: the applied SE's K x K box plus a 1-pixel margin, drawn
+ * large, with EVERY value written in. Margin cells are dimmed: they are context
+ * only and do not take part in this step's calculation.
+ */
+function renderMagnifier(position) {
+  const K = appState.seSize, applied = derived.appliedSe;
+  const windowSize = K + 2;
+  const left = position.x - applied.origin.col - 1;    // image x of the window's first column
+  const top = position.y - applied.origin.row - 1;     // image y of the window's first row
+  // Big cells for small SEs, smaller for big ones, so the window stays about 250px wide.
+  const magnifiedCell = Math.max(22, Math.min(44, Math.floor(250 / windowSize) - 1));
+  dom.magnifierFrame.style.setProperty("--cell", magnifiedCell + "px");   // local override of the pixel size
+
+  const cells = buildCellGrid(dom.magnifierGrid, windowSize, windowSize, "pixel");
+  const axis = buildAxisLabels(dom.magAxisTop, dom.magAxisLeft, left, top, windowSize, appState.imageSize);
+  for (let wy = 0; wy < windowSize; wy++) {
+    for (let wx = 0; wx < windowSize; wx++) {
+      const x = left + wx, y = top + wy;
+      const info = describeStepCell(x, y, position);
+      const cell = cells[wy][wx];
+      cell.className = stepCellClassName(info) + (info.seRole === null ? " context" : "");
+      if (info.isOutside) clearPixelColour(cell); else setPixelColour(cell, info.value);
+      setCellText(cell, String(info.value));
+      cell.title = info.isOutside ? `(x=${x}, y=${y}) outside the image, counts as 0` : `(x=${x}, y=${y}) = ${info.value}`;
+    }
+  }
+  highlightAxis(axis, position.x - left, position.y - top);
+  dom.magnifierCaption.textContent =
+    `x ${left + 1}..${left + K}, y ${top + 1}..${top + K} (SE box) plus a dimmed 1-pixel margin. ` +
+    `Orange cells feed the calculation.`;
+}
+
+/**
+ * Scan path drawn in an SVG laid over the step view:
+ *   - a faint dot on every origin visited before this step,
+ *   - a faint line along each row, dashed where the scan jumps to the next row,
+ *   - arrows (getting stronger) for the most recent moves.
+ */
+const SCAN_ARROW_COUNT = 6;
+function renderScanPath() {
+  const svg = dom.scanPathSvg;
+  svg.setAttribute("width", dom.stepViewGrid.offsetWidth);
+  svg.setAttribute("height", dom.stepViewGrid.offsetHeight);
+  if (!appState.showScanPath) { svg.innerHTML = ""; return; }
+
+  // Pixel centre in SVG coordinates, measured from the real cells so it follows the zoom.
+  const firstCell = stepViewCells[0][0];
+  const pitch = stepViewCells[0][1].offsetLeft - firstCell.offsetLeft;   // cell + 1px grid line
+  const half = firstCell.offsetWidth / 2;
+  const centreOf = p => ({
+    cx: firstCell.offsetLeft + (p.x + stepViewPadding) * pitch + half,
+    cy: firstCell.offsetTop + (p.y + stepViewPadding) * pitch + half,
+  });
+
+  const current = appState.currentStepIndex;
+  const visited = derived.visitedPositions.slice(0, current + 1);
+  let rowLines = "", rowJumps = "", dots = "", arrows = "";
+  const dotRadius = Math.max(2, half * 0.18);
+  visited.forEach((p, i) => {
+    const c = centreOf(p);
+    if (i < current) dots += `<circle cx="${c.cx}" cy="${c.cy}" r="${dotRadius}"/>`;
+    if (i > 0) {
+      const prev = centreOf(visited[i - 1]);
+      const segment = `M${prev.cx} ${prev.cy}L${c.cx} ${c.cy}`;
+      if (p.y !== visited[i - 1].y) rowJumps += segment; else rowLines += segment;
+    }
+  });
+  // Arrows for the last few moves; each stops short of the next origin ring.
+  for (let i = Math.max(1, current - SCAN_ARROW_COUNT + 1); i <= current; i++) {
+    const from = centreOf(visited[i - 1]), to = centreOf(visited[i]);
+    const strength = 1 - (current - i) / SCAN_ARROW_COUNT;         // 1 for the newest arrow
+    arrows += arrowSvg(from, to, half * 0.85, 0.25 + 0.75 * strength);
+  }
+  svg.innerHTML =
+    `<path d="${rowLines}" stroke="#7c3aed" stroke-opacity="0.35" stroke-width="2" fill="none"/>` +
+    `<path d="${rowJumps}" stroke="#7c3aed" stroke-opacity="0.25" stroke-width="1.5" stroke-dasharray="4 4" fill="none"/>` +
+    `<g fill="#7c3aed" fill-opacity="0.55">${dots}</g>` + arrows;
+}
+
+/** An SVG arrow from `from` to `to`, shortened by `shorten` px at both ends so it does not hide the cells. */
+function arrowSvg(from, to, shorten, opacity) {
+  const dx = to.cx - from.cx, dy = to.cy - from.cy;
+  const length = Math.hypot(dx, dy);
+  if (length < 2 * shorten + 4) shorten = Math.max(0, (length - 4) / 2);
+  const ux = dx / length, uy = dy / length;             // unit direction
+  const startX = from.cx + ux * shorten, startY = from.cy + uy * shorten;
+  const tipX = to.cx - ux * shorten, tipY = to.cy - uy * shorten;
+  const head = 7, wing = 4.5;                           // arrow-head length and half-width
+  const baseX = tipX - ux * head, baseY = tipY - uy * head;
+  const points = `${tipX},${tipY} ${baseX - uy * wing},${baseY + ux * wing} ${baseX + uy * wing},${baseY - ux * wing}`;
+  return `<g opacity="${opacity.toFixed(2)}" stroke="#7c3aed" fill="#7c3aed">` +
+         `<line x1="${startX}" y1="${startY}" x2="${baseX}" y2="${baseY}" stroke-width="2.5"/>` +
+         `<polygon points="${points}" stroke="none"/></g>`;
+}
+
+/** Scroll a container just enough that the rectangle from firstCell to lastCell is visible. */
+function keepInView(scrollBox, firstCell, lastCell) {
+  const box = scrollBox.getBoundingClientRect();
+  const first = firstCell.getBoundingClientRect(), last = lastCell.getBoundingClientRect();
+  const margin = 26;   // leaves room for the sticky axis labels
+  if (first.left < box.left) scrollBox.scrollLeft -= box.left - first.left + margin;
+  else if (last.right > box.right) scrollBox.scrollLeft += last.right - box.right + margin;
+  if (first.top < box.top) scrollBox.scrollTop -= box.top - first.top + margin;
+  else if (last.bottom > box.bottom) scrollBox.scrollTop += last.bottom - box.bottom + margin;
+}
+
+/** Plain-English explanation of the current step, plus each covered pixel with its coordinates. */
+function renderCalculationPanel(result) {
+  // Main sentence, with the output value in bold.
+  const sentence = result.explanationText;
+  const cut = sentence.lastIndexOf("output =");
+  dom.calculationText.innerHTML = result.outputValue === null
+    ? `<span class="warning">${sentence}</span>`
+    : `${sentence.slice(0, cut)}<span class="result">${sentence.slice(cut)}</span>`;
+
+  // One chip per covered pixel. "Decisive" pixels are the ones that settle the answer:
+  //   binary: a 0 in erosion (breaks "all are 1"), a 1 in dilation (makes "at least one");
+  //   grey  : the pixels holding the minimum (erosion) or maximum (dilation).
+  const decisiveValue = appState.mode === "grey" ? result.outputValue
+    : (appState.operation === "erosion" ? 0 : 1);
+  dom.coveredList.innerHTML = "";
+  for (const cell of result.coveredCells) {
+    const chip = document.createElement("span");
+    chip.className = "covered-chip" + (cell.isOutside ? " outside" : "") + (cell.value === decisiveValue ? " decisive" : "");
+    chip.textContent = `(${cell.x},${cell.y}): ${cell.value}${cell.isOutside ? "*" : ""}`;
+    dom.coveredList.appendChild(chip);
+  }
+
+  const hasOutside = result.coveredCells.some(c => c.isOutside);
+  dom.calculationFootnote.textContent = hasOutside ? "* outside the image, counts as 0 (background)." : "";
+
+  const reflectionNote = isReflectionActive()
+    ? " The SE is reflected (rotated 180° about its origin) before sliding."
+    : " The SE is used exactly as drawn (reflection off).";
+  if (appState.mode === "grey") {
+    dom.ruleText.innerHTML = appState.operation === "erosion"
+      ? "<b>Grey erosion rule (flat SE):</b> output = the <i>minimum</i> of the covered values. Dark values spread and bright regions shrink. "
+        + "Outside pixels count as 0, so wherever the SE overhangs the border the output is 0. Highlighted chips hold the minimum."
+      : "<b>Grey dilation rule (flat SE):</b> output = the <i>maximum</i> of the covered values. Bright values spread and dark regions shrink. "
+        + "Highlighted chips hold the maximum." + reflectionNote;
+    return;
+  }
+  dom.ruleText.innerHTML = appState.operation === "erosion"
+    ? "<b>Erosion rule:</b> output is 1 only if <i>every</i> covered pixel is 1, i.e. the SE fits inside the foreground. Highlighted chips are the 0s that break the fit."
+    : "<b>Dilation rule:</b> output is 1 if <i>at least one</i> covered pixel is 1, i.e. the SE hits the foreground. Highlighted chips are the 1s that cause the hit." + reflectionNote;
+}
+
+/* =====================================================================
+   7. STEPPING AND PLAYBACK
+   ===================================================================== */
+let playTimer = null;
+
+function goToStep(index) {
+  const last = derived.visitedPositions.length - 1;
+  appState.currentStepIndex = Math.max(0, Math.min(last, index));
+  renderStep();
+}
+
+/** Jump to the previous/next scan row, staying in the closest column. */
+function goToNeighbourRow(direction) {
+  const current = derived.visitedPositions[appState.currentStepIndex];
+  const rowYs = [...new Set(derived.visitedPositions.map(p => p.y))];
+  const targetY = rowYs[rowYs.indexOf(current.y) + direction];
+  if (targetY === undefined) return;
+  let bestIndex = -1, bestDistance = Infinity;
+  derived.visitedPositions.forEach((p, index) => {
+    if (p.y === targetY && Math.abs(p.x - current.x) < bestDistance) {
+      bestDistance = Math.abs(p.x - current.x);
+      bestIndex = index;
+    }
+  });
+  goToStep(bestIndex);
+}
+
+function setPlaying(shouldPlay) {
+  appState.isPlaying = shouldPlay;
+  clearTimeout(playTimer);
+  dom.playPauseButton.textContent = shouldPlay ? "⏸ Pause" : "▶ Play";
+  dom.playPauseButton.classList.toggle("active", shouldPlay);
+  if (shouldPlay) {
+    // Pressing play on the last step starts again from the first.
+    if (appState.currentStepIndex >= derived.visitedPositions.length - 1) goToStep(0);
+    scheduleNextTick();
+  }
+}
+
+function scheduleNextTick() {
+  playTimer = setTimeout(() => {
+    if (appState.currentStepIndex >= derived.visitedPositions.length - 1) { setPlaying(false); return; }
+    goToStep(appState.currentStepIndex + 1);
+    scheduleNextTick();
+  }, 1000 / appState.stepsPerSecond);
+}
+
+dom.firstButton.addEventListener("click", () => goToStep(0));
+dom.prevButton.addEventListener("click", () => goToStep(appState.currentStepIndex - 1));
+dom.nextButton.addEventListener("click", () => goToStep(appState.currentStepIndex + 1));
+dom.lastButton.addEventListener("click", () => goToStep(derived.visitedPositions.length - 1));
+dom.playPauseButton.addEventListener("click", () => setPlaying(!appState.isPlaying));
+
+dom.speedSlider.addEventListener("input", () => {
+  appState.stepsPerSecond = Number(dom.speedSlider.value) / 2;   // slider 1..40 -> 0.5..20 steps/s
+  dom.speedLabel.textContent = appState.stepsPerSecond + " steps/s";
+});
+
+/* Clicking an output cell jumps to the step that computes it. */
+dom.outputGrid.addEventListener("click", event => {
+  const cell = event.target.closest(".pixel");
+  if (!cell) return;
+  const stepIndex = derived.stepIndexAt[Number(cell.dataset.y)][Number(cell.dataset.x)];
+  if (stepIndex !== -1) goToStep(stepIndex);
+});
+
+/* Keyboard: arrows step, Space plays/pauses, Home/End jump, Esc cancels "Set origin". */
+window.addEventListener("keydown", event => {
+  if (event.key === "Escape" && appState.isSettingOrigin) {
+    appState.isSettingOrigin = false;
+    renderSeEditor();
+    return;
+  }
+  // Leave typing fields alone.
+  const target = event.target;
+  if (target.tagName === "SELECT" || target.tagName === "TEXTAREA" ||
+      (target.tagName === "INPUT" && ["text", "number"].includes(target.type))) return;
+
+  const actions = {
+    ArrowRight: () => goToStep(appState.currentStepIndex + 1),
+    ArrowLeft:  () => goToStep(appState.currentStepIndex - 1),
+    ArrowDown:  () => goToNeighbourRow(+1),
+    ArrowUp:    () => goToNeighbourRow(-1),
+    Home:       () => goToStep(0),
+    End:        () => goToStep(derived.visitedPositions.length - 1),
+    " ":        () => setPlaying(!appState.isPlaying),
+  };
+  if (actions[event.key]) {
+    event.preventDefault();   // stop page scrolling and sliders from also reacting
+    actions[event.key]();
+  }
+});
+
+/* Don't leave keyboard focus on buttons/sliders/checkboxes after using them with the
+   mouse, otherwise Space would "click" the button again and arrows would move a slider. */
+document.addEventListener("click", event => {
+  const control = event.target.closest("button, input[type=checkbox], input[type=radio]");
+  if (control) control.blur();
+});
+document.addEventListener("change", event => {
+  if (event.target.matches("input[type=range], input[type=checkbox], input[type=radio]")) event.target.blur();
+});
+
+/* =====================================================================
+   8. EVENTS: painting the image
+   Pointer events work for mouse, pen and touch. On press we decide the
+   paint value (the opposite of the pressed pixel), then every pixel the
+   pointer passes over gets that value, so a drag never flickers.
+   ===================================================================== */
+let paintValue = null;   // null = not painting; otherwise the value being painted
+
+/** Find the grid cell under the pointer (works during touch-drag too). */
+function cellUnderPointer(event, gridElement) {
+  const element = document.elementFromPoint(event.clientX, event.clientY);
+  const cell = element && element.closest(".pixel");
+  if (!cell || cell.parentElement !== gridElement) return null;
+  return { x: Number(cell.dataset.x), y: Number(cell.dataset.y) };
+}
+
+function paintPixel(x, y) {
+  if (appState.imagePixels[y][x] === paintValue) return;
+  appState.imagePixels[y][x] = paintValue;
+  onImageChanged();
+}
+
+dom.imageEditorGrid.addEventListener("pointerdown", event => {
+  const hit = cellUnderPointer(event, dom.imageEditorGrid);
+  if (!hit) return;
+  event.preventDefault();
+  paintValue = appState.mode === "grey"
+    ? appState.greyPaintValue                              // grey: paint the chosen value
+    : (appState.imagePixels[hit.y][hit.x] === 1 ? 0 : 1);  // binary: toggle
+  paintPixel(hit.x, hit.y);
+});
+window.addEventListener("pointermove", event => {
+  if (paintValue === null) return;
+  const hit = cellUnderPointer(event, dom.imageEditorGrid);
+  if (hit) paintPixel(hit.x, hit.y);
+});
+window.addEventListener("pointerup", () => { paintValue = null; });
+window.addEventListener("pointercancel", () => { paintValue = null; });
+
+dom.clearImageButton.addEventListener("click", () => {
+  appState.imagePixels = createGrid(appState.imageSize, appState.imageSize, 0);
+  onImageChanged();
+});
+
+dom.imageSizeSlider.addEventListener("input", () => {
+  appState.imageSize = Number(dom.imageSizeSlider.value);
+  dom.imageSizeLabel.textContent = appState.imageSize;
+  appState.imagePixels = resizeImage(appState.imagePixels, appState.imageSize);
+  rebuildImageEditor();
+  rebuildStepViewAndOutput();
+  onImageChanged();
+});
+
+/* =====================================================================
+   9. EVENTS: editing the structuring element and choosing the operation
+   ===================================================================== */
+dom.seEditorGrid.addEventListener("click", event => {
+  const cell = event.target.closest(".se-cell");
+  if (!cell) return;
+  const row = Number(cell.dataset.y), col = Number(cell.dataset.x);
+  if (appState.isSettingOrigin) {
+    // "Set origin" mode: move the anchor here, then leave the mode.
+    appState.seOrigin = { row, col };
+    appState.isSettingOrigin = false;
+    rebuildStepViewAndOutput();          // the padding ring may need a new width
+  } else {
+    // Normal mode: toggle whether this cell belongs to the shape.
+    appState.seMask[row][col] = appState.seMask[row][col] === 1 ? 0 : 1;
+  }
+  onSeChanged();
+});
+
+dom.setOriginButton.addEventListener("click", () => {
+  appState.isSettingOrigin = !appState.isSettingOrigin;
+  renderSeEditor();
+});
+
+dom.seFillButton.addEventListener("click", () => {
+  appState.seMask = createGrid(appState.seSize, appState.seSize, 1);
+  onSeChanged();
+});
+dom.seClearButton.addEventListener("click", () => {
+  appState.seMask = createGrid(appState.seSize, appState.seSize, 0);
+  onSeChanged();
+});
+dom.seCrossButton.addEventListener("click", () => {
+  // Plus shape: the origin's row and the origin's column.
+  const { row: originRow, col: originCol } = appState.seOrigin;
+  appState.seMask = appState.seMask.map((maskRow, row) =>
+    maskRow.map((_, col) => (row === originRow || col === originCol) ? 1 : 0));
+  onSeChanged();
+});
+
+dom.seSizeSlider.addEventListener("input", () => {
+  // Changing K resets the SE to a full square with the origin at the centre.
+  appState.seSize = Number(dom.seSizeSlider.value);
+  dom.seSizeLabel.textContent = appState.seSize;
+  appState.seMask = createGrid(appState.seSize, appState.seSize, 1);
+  appState.seOrigin = defaultOrigin(appState.seSize);
+  appState.isSettingOrigin = false;
+  rebuildSeEditor();
+  rebuildStepViewAndOutput();
+  onSeChanged();
+});
+
+document.querySelectorAll('input[name="operation"]').forEach(radio => {
+  radio.addEventListener("change", () => {
+    appState.operation = radio.value;
+    onSeChanged();
+  });
+});
+dom.reflectCheckbox.addEventListener("change", () => {
+  appState.reflectForDilation = dom.reflectCheckbox.checked;
+  onSeChanged();
+});
+
+/* =====================================================================
+   10. EVENTS: view options
+   ===================================================================== */
+dom.cellSizeSlider.addEventListener("input", () => {
+  const size = Number(dom.cellSizeSlider.value);
+  document.documentElement.style.setProperty("--cell", size + "px");
+  dom.cellSizeLabel.textContent = size + "px";
+  renderStep();   // the scan path is drawn in pixels, so redraw it at the new size
+});
+dom.scanPathCheckbox.addEventListener("change", () => {
+  appState.showScanPath = dom.scanPathCheckbox.checked;
+  renderScanPath();
+});
+
+/* =====================================================================
+   10b. EVENTS: binary / grey-scale mode and the grey paint value
+   ===================================================================== */
+document.querySelectorAll('input[name="mode"]').forEach(radio => {
+  radio.addEventListener("change", () => {
+    appState.imagePixels = convertImageMode(appState.imagePixels, radio.value);
+    appState.mode = radio.value;
+    updateModeUi();
+    onImageChanged();
+  });
+});
+
+function setGreyPaintValue(rawValue) {
+  const value = Math.max(0, Math.min(255, Math.round(Number(rawValue) || 0)));
+  appState.greyPaintValue = value;
+  dom.greyPaintSlider.value = value;
+  dom.greyPaintNumber.value = value;
+  dom.greyPaintSwatch.style.background = `rgb(${value}, ${value}, ${value})`;
+}
+dom.greyPaintSlider.addEventListener("input", () => setGreyPaintValue(dom.greyPaintSlider.value));
+dom.greyPaintNumber.addEventListener("change", () => setGreyPaintValue(dom.greyPaintNumber.value));
+dom.greyPaintNumber.addEventListener("keydown", event => {
+  if (event.key === "Enter") { setGreyPaintValue(dom.greyPaintNumber.value); dom.greyPaintNumber.blur(); }
+});
+
+/** Show the controls, help text and legends that belong to the current mode. */
+function updateModeUi() {
+  const isGrey = appState.mode === "grey";
+  dom.greyPaintRow.hidden = !isGrey;
+  dom.imageHelpText.textContent = isGrey
+    ? "Click or drag to paint the chosen value (0 = black … 255 = white). Clear image sets every pixel to 0."
+    : "Click a pixel to toggle it. Drag to paint: the whole stroke takes the new value of the first pixel you pressed.";
+  dom.imageLegend.innerHTML = isGrey
+    ? '<span>0 <i class="swatch grey-ramp"></i> 255</span>'
+    : '<span><i class="swatch value-1"></i>1 (foreground)</span><span><i class="swatch value-0"></i>0 (background)</span>';
+  dom.outputValueLegend.innerHTML = isGrey
+    ? '0 <i class="swatch grey-ramp"></i> 255'
+    : '<i class="swatch value-1"></i>1 &nbsp;<i class="swatch value-0"></i>0';
+}
+
+/* =====================================================================
+   11. CHANGE HANDLERS: any edit recomputes the result and redraws
+   ===================================================================== */
+function onImageChanged() {
+  renderImageEditor();
+  recomputeDerived();
+  renderStep();
+}
+function onSeChanged() {
+  renderSeEditor();
+  dom.reflectRow.classList.toggle("disabled", appState.operation !== "dilation");
+  recomputeDerived();
+  renderStep();
+}
+
+/* =====================================================================
+   10c. EVENTS: stride
+   ===================================================================== */
+function applyStrideInput() {
+  const stride = Math.max(1, Math.min(10, Math.round(Number(dom.strideInput.value) || 1)));
+  dom.strideInput.value = stride;
+  appState.stride = stride;
+  recomputeDerived();
+  renderStep();
+}
+dom.strideInput.addEventListener("change", applyStrideInput);
+dom.strideInput.addEventListener("keydown", event => {
+  if (event.key === "Enter") { applyStrideInput(); dom.strideInput.blur(); }
+});
+
+/* =====================================================================
+   10d. PRESET IMAGES
+   Every preset is generated as a grey image (0..255). In binary mode it is
+   thresholded with the same rule as the mode switch (>= 128 becomes 1).
+   ===================================================================== */
+
+/** Small seeded random-number generator (mulberry32), so "Noisy" looks the same every time. */
+function seededRandom(seed) {
+  return function nextRandom() {
+    seed = (seed + 0x6D2B79F5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;   // uniform in [0, 1)
+  };
+}
+
+/** Build an N x N image from a function valueAt(x, y). */
+function imageFromFunction(N, valueAt) {
+  return Array.from({ length: N }, (_, y) => Array.from({ length: N }, (_, x) => valueAt(x, y)));
+}
+
+const clampToByte = v => Math.max(0, Math.min(255, Math.round(v)));
+
+const presetGenerators = {
+  // Filled square, a quarter of the image in from each side.
+  square(N) {
+    const margin = Math.round(N / 4);
+    return imageFromFunction(N, (x, y) =>
+      (x >= margin && x < N - margin && y >= margin && y < N - margin) ? 255 : 0);
+  },
+  // Ring: pixels whose distance from the centre lies between two radii.
+  ring(N) {
+    const centre = (N - 1) / 2, outer = N * 0.42, inner = N * 0.22;
+    return imageFromFunction(N, (x, y) => {
+      const distance = Math.hypot(x - centre, y - centre);
+      return (distance <= outer && distance >= inner) ? 255 : 0;
+    });
+  },
+  // Square with noise. Binary: about 12% of pixels flipped (salt and pepper).
+  // Grey: the square is about 190, the background about 50, each with random noise of up to ±60.
+  noisy(N, mode) {
+    const random = seededRandom(42);
+    const square = presetGenerators.square(N);
+    return square.map(row => row.map(value => {
+      if (mode === "binary") return random() < 0.12 ? 255 - value : value;
+      const base = value === 255 ? 190 : 50;
+      return clampToByte(base + (random() - 0.5) * 120);
+    }));
+  },
+  // Horizontal ramp: 0 at the left edge to 255 at the right edge.
+  gradient(N) {
+    return imageFromFunction(N, x => clampToByte((x / (N - 1)) * 255));
+  },
+  // Two soft Gaussian blobs, one brighter (peak about 240) than the other (peak about 170).
+  blobs(N) {
+    const blob = (x, y, cx, cy, radius, peak) =>
+      peak * Math.exp(-((x - cx) ** 2 + (y - cy) ** 2) / (2 * radius * radius));
+    return imageFromFunction(N, (x, y) => clampToByte(
+      blob(x, y, N * 0.32, N * 0.34, N * 0.16, 240) + blob(x, y, N * 0.68, N * 0.66, N * 0.2, 170)));
+  },
+};
+
+function makePreset(name, N, mode) {
+  const greyImage = presetGenerators[name](N, mode);
+  return mode === "binary" ? convertImageMode(greyImage, "binary") : greyImage;
+}
+
+document.querySelectorAll("[data-preset]").forEach(button => {
+  button.addEventListener("click", () => {
+    appState.imagePixels = makePreset(button.dataset.preset, appState.imageSize, appState.mode);
+    onImageChanged();
+  });
+});
+
+/* =====================================================================
+   12. SELF-CHECKS
+   Run once on load, using only the pure morphology functions (no DOM).
+   Results go to the browser console (F12 → Console) and to the badge
+   in the header. Run runSelfChecks() in the console to repeat them.
+   ===================================================================== */
+function runSelfChecks() {
+  const results = [];
+  const check = (name, passed) => results.push({ name, passed: Boolean(passed) });
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+  // Helpers for building test images and running an operation the way the app does.
+  const imageWithOnes = (N, points) => {
+    const image = createGrid(N, N, 0);
+    points.forEach(([x, y]) => { image[y][x] = 1; });
+    return image;
+  };
+  const filledRect = (N, x0, y0, x1, y1) => imageFromFunction(N, (x, y) => (x >= x0 && x <= x1 && y >= y0 && y <= y1) ? 1 : 0);
+  const runOperation = (image, seMask, seOrigin, operation, mode = "binary", reflect = true, stride = 1) => {
+    const applied = getAppliedSe(seMask, seOrigin, operation, reflect);
+    return computeFullOutput(image, seMaskToOffsets(applied.mask, applied.origin), operation, mode, stride);
+  };
+  const fullSe = createGrid(3, 3, 1);
+  const centre = { row: 1, col: 1 };
+
+  // 1. The example from the brief.
+  check("3×3 block of 1s in a 5×5 image, eroded by a full 3×3 SE, leaves a single 1 at the centre",
+    same(runOperation(filledRect(5, 1, 1, 3, 3), fullSe, centre, "erosion"), imageWithOnes(5, [[2, 2]])));
+
+  // 2. Dilation of a single pixel stamps a copy of the SE.
+  check("A single 1 at (2,2), dilated by a full 3×3 SE, becomes a 3×3 block",
+    same(runOperation(imageWithOnes(5, [[2, 2]]), fullSe, centre, "dilation"), filledRect(5, 1, 1, 3, 3)));
+
+  // 3. Reflection with an asymmetric SE {origin, right neighbour}.
+  const pairSe = [[0, 0, 0], [0, 1, 1], [0, 0, 0]];
+  const singlePixel = imageWithOnes(5, [[2, 2]]);
+  check("Reflect on: SE {origin, right neighbour} dilates (2,2) into {(2,2), (3,2)} (Minkowski sum)",
+    same(runOperation(singlePixel, pairSe, centre, "dilation", "binary", true), imageWithOnes(5, [[2, 2], [3, 2]])));
+  check("Reflect off: the same SE gives the mirrored result {(1,2), (2,2)}",
+    same(runOperation(singlePixel, pairSe, centre, "dilation", "binary", false), imageWithOnes(5, [[1, 2], [2, 2]])));
+
+  // 4. Outside the image counts as 0.
+  check("Border is background: an all-ones 5×5 image eroded by a 3×3 SE keeps only the inner 3×3",
+    same(runOperation(filledRect(5, 0, 0, 4, 4), fullSe, centre, "erosion"), filledRect(5, 1, 1, 3, 3)));
+
+  // 5. Origin on a cell that is not part of the shape: SE = { (-1,-1) } is a pure shift.
+  const cornerOnlySe = [[1, 0, 0], [0, 0, 0], [0, 0, 0]];
+  const random = seededRandom(7);
+  const randomImage = imageFromFunction(6, () => (random() < 0.5 ? 1 : 0));
+  const shiftedDownRight = imageFromFunction(6, (x, y) => getPixelOrBackground(randomImage, x - 1, y - 1));
+  check("Origin outside the shape: SE with only the top-left cell, eroding, shifts the image down-right by 1",
+    same(runOperation(randomImage, cornerOnlySe, centre, "erosion"), shiftedDownRight));
+
+  // 6. Grey-scale min / max.
+  const greyRamp = [[10, 20, 30], [40, 50, 60], [70, 80, 90]];
+  const fullOffsets = seMaskToOffsets(fullSe, centre);
+  const greyErosionCentre = computeOutputAt(greyRamp, fullOffsets, 1, 1, "erosion", "grey").outputValue;
+  const greyDilationCentre = computeOutputAt(greyRamp, fullOffsets, 1, 1, "dilation", "grey").outputValue;
+  check("Grey: at the centre of [[10,20,30],[40,50,60],[70,80,90]], erosion = min = 10 and dilation = max = 90",
+    greyErosionCentre === 10 && greyDilationCentre === 90);
+  check("Grey: erosion at the corner (0,0) is 0, because the SE covers outside pixels (= 0)",
+    computeOutputAt(greyRamp, fullOffsets, 0, 0, "erosion", "grey").outputValue === 0);
+
+  // 7. Stride.
+  const strideTwoPositions = listVisitedPositions(5, 2);
+  const strideTwoOutput = runOperation(filledRect(5, 0, 0, 4, 4), fullSe, centre, "dilation", "binary", true, 2);
+  check("Stride 2 on 5×5 visits the 9 positions (0,0) (2,0) (4,0) (0,2) … (4,4) and leaves the other 16 unvisited",
+    strideTwoPositions.map(p => `${p.x},${p.y}`).join(" ") === "0,0 2,0 4,0 0,2 2,2 4,2 0,4 2,4 4,4" &&
+    strideTwoOutput.flat().filter(v => v === null).length === 16);
+
+  // 8. Mode conversion.
+  check("Mode conversion: grey [0,127,128,255] → binary [0,0,1,1], and binary → grey → binary round-trips",
+    same(convertImageMode([[0, 127, 128, 255]], "binary"), [[0, 0, 1, 1]]) &&
+    same(convertImageMode(convertImageMode(randomImage, "grey"), "binary"), randomImage));
+
+  // 9-11. Random cases against independent definitions.
+  let matchesSetDefinitions = true, greyMatchesBinary = true, panelMatchesOutput = true;
+  for (let trial = 0; trial < 30; trial++) {
+    const N = 5 + Math.floor(random() * 5), K = 1 + Math.floor(random() * 5);
+    const image = imageFromFunction(N, () => (random() < 0.45 ? 1 : 0));
+    const seMask = imageFromFunction(K, () => (random() < 0.6 ? 1 : 0));
+    seMask[Math.floor(random() * K)][Math.floor(random() * K)] = 1;      // never empty
+    const seOrigin = { row: Math.floor(random() * K), col: Math.floor(random() * K) };
+    const B = seMaskToOffsets(seMask, seOrigin);                          // B as drawn
+
+    // Textbook set definitions, written independently of computeOutputAt:
+    //   erosion  A ⊖ B = { z : z + b ∈ A for every b ∈ B }
+    //   dilation A ⊕ B = { a + b : a ∈ A, b ∈ B }        (Minkowski sum)
+    const inA = (x, y) => getPixelOrBackground(image, x, y) === 1;
+    const referenceErosion = imageFromFunction(N, (x, y) => B.every(b => inA(x + b.dx, y + b.dy)) ? 1 : 0);
+    const referenceDilation = createGrid(N, N, 0);
+    for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+      if (!inA(x, y)) continue;
+      for (const b of B) {
+        const zx = x + b.dx, zy = y + b.dy;
+        if (zx >= 0 && zy >= 0 && zx < N && zy < N) referenceDilation[zy][zx] = 1;
+      }
+    }
+    const appErosion = runOperation(image, seMask, seOrigin, "erosion");
+    const appDilation = runOperation(image, seMask, seOrigin, "dilation", "binary", true);
+    if (!same(appErosion, referenceErosion) || !same(appDilation, referenceDilation)) matchesSetDefinitions = false;
+
+    // Grey min/max on a 0/255 image must equal 255 × the binary answer.
+    const greyImage = convertImageMode(image, "grey");
+    const times255 = grid => grid.map(row => row.map(v => v * 255));
+    if (!same(runOperation(greyImage, seMask, seOrigin, "erosion", "grey"), times255(appErosion)) ||
+        !same(runOperation(greyImage, seMask, seOrigin, "dilation", "grey"), times255(appDilation))) greyMatchesBinary = false;
+
+    // The sentence shown in the panel must end with the same value as the output grid.
+    const applied = getAppliedSe(seMask, seOrigin, "dilation", true);
+    const offsets = seMaskToOffsets(applied.mask, applied.origin);
+    for (const { x, y } of listVisitedPositions(N, 1)) {
+      const text = computeOutputAt(greyImage, offsets, x, y, "dilation", "grey", true).explanationText;
+      const shownValue = Number(text.match(/output = (\d+)\.$/)[1]);
+      if (shownValue !== times255(appDilation)[y][x]) panelMatchesOutput = false;
+    }
+  }
+  check("30 random images/SEs: binary results match the set definitions (B_z ⊆ A for erosion, Minkowski sum for dilation)", matchesSetDefinitions);
+  check("30 random cases: grey min/max on a 0/255 image equals 255 × the binary result", greyMatchesBinary);
+  check("30 random cases: the 'output = …' value in the calculation text matches the output grid at every position", panelMatchesOutput);
+
+  // Report.
+  const passedCount = results.filter(r => r.passed).length;
+  console.group(`Morphology self-checks: ${passedCount}/${results.length} passed`);
+  results.forEach(r => (r.passed ? console.log : console.error)(`${r.passed ? "PASS" : "FAIL"}  ${r.name}`));
+  console.groupEnd();
+  const allPassed = passedCount === results.length;
+  dom.selfCheckBadge.textContent = `Self-checks: ${passedCount}/${results.length} passed`;
+  dom.selfCheckBadge.className = "badge " + (allPassed ? "pass" : "fail");
+  dom.selfCheckBadge.title = results.map(r => `${r.passed ? "✔" : "✘"} ${r.name}`).join("\n") +
+    "\n\nDetails are also in the browser console (F12).";
+  return results;
+}
+
+/* =====================================================================
+   13. START-UP
+   ===================================================================== */
+function initialise() {
+  appState.imagePixels = createGrid(appState.imageSize, appState.imageSize, 0);
+  appState.seMask = createGrid(appState.seSize, appState.seSize, 1);
+  appState.seOrigin = defaultOrigin(appState.seSize);
+  rebuildImageEditor();
+  rebuildSeEditor();
+  rebuildStepViewAndOutput();
+  updateModeUi();
+  onSeChanged();
+}
+initialise();
+runSelfChecks();
+</script>
+</body>
+</html>
