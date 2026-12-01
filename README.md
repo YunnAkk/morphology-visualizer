@@ -3,6 +3,8 @@ An interactive, browser-based educational tool for understanding mathematical mo
 
 The visualiser demonstrates how erosion and dilation work by sliding a structuring element (SE) across an image, showing the individual pixel calculations and the resulting output step by step.
 
+**[Try the live visualiser](https://YunnAkk.github.io/morphology-visualizer/morphology.html)**
+
 ## Features
 - **Binary and grey-scale images**: Supports binary pixel values (0 and 1) and grey-scale intensities (0–255).
 - **Interactive image editor**: Draw custom images on adjustable grids ranging from 5×5 to 40×40 pixels.
@@ -46,7 +48,6 @@ The application runs entirely in the browser and can be used offline.
 - `README.md` – Project documentation.
 
 ## Purpose
-
 This project is designed as an educational resource for students, teachers and anyone interested in digital image processing, computer vision and mathematical morphology.
 
 Its goal is to make morphological operations easier to understand through interactive experimentation, transparent calculations and visual feedback.
